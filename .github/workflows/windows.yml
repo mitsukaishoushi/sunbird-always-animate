@@ -1,0 +1,81 @@
+name: Windows build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/windows.yml
+      - sunbird-always-animate.patch
+      - always-animate.js
+      - Launch-Sunbird-AlwaysAnimate.cmd
+      - README.md
+
+permissions:
+  contents: read
+
+concurrency:
+  group: always-animate-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - name: Check out the patch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Check out the matching Sunbird revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: sunbird-tools/sunbird
+          ref: 39ea1402d4556c7f7608d6a6de730cac01f1bade
+          path: upstream
+          persist-credentials: false
+
+      - name: Apply the native patch
+        working-directory: upstream
+        run: |
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'sunbird-always-animate.patch'
+          git apply --check $patch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git apply $patch
+
+      - name: Install Rust for Windows x64
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+
+      - name: Build the patched Sunbird loader
+        working-directory: upstream
+        run: cargo +stable-x86_64-pc-windows-msvc build --locked --release -p phoenix-loader
+
+      - name: Verify and package
+        run: |
+          node --check always-animate.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dll = (Resolve-Path 'upstream/target/release/phoenix.dll').Path
+          $bytes = [System.IO.File]::ReadAllBytes($dll)
+          $header = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ([BitConverter]::ToUInt16($bytes, 0) -ne 0x5a4d -or
+              [BitConverter]::ToUInt32($bytes, $header) -ne 0x4550 -or
+              [BitConverter]::ToUInt16($bytes, $header + 4) -ne 0x8664 -or
+              ([BitConverter]::ToUInt16($bytes, $header + 22) -band 0x2000) -eq 0) {
+            throw 'The output is not a Windows x64 DLL.'
+          }
+          New-Item -ItemType Directory -Path 'dist' | Out-Null
+          Copy-Item -LiteralPath $dll -Destination 'dist/phoenix-always-animate.dll'
+          Copy-Item -LiteralPath 'always-animate.js','Launch-Sunbird-AlwaysAnimate.cmd','README.md' -Destination 'dist'
+          Get-FileHash -LiteralPath 'dist/phoenix-always-animate.dll' -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash)  phoenix-always-animate.dll" } |
+            Set-Content -LiteralPath 'dist/SHA256SUMS.txt' -Encoding ascii
+
+      - name: Upload Windows build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Sunbird-AlwaysAnimate-Windows-x64
+          path: dist/
+          if-no-files-found: error
