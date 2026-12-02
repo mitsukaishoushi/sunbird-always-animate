@@ -14,148 +14,153 @@ index df790b7..5cd1b2e 100644
      unlockStreamQuality?(): Remover;
 diff --git a/crates/runtime-desktop/src/always_animate.rs b/crates/runtime-desktop/src/always_animate.rs
 new file mode 100644
-index 0000000..c32da1e
+index 0000000..70156d8
 --- /dev/null
 +++ b/crates/runtime-desktop/src/always_animate.rs
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,84 @@
 +//! Autoplay of visible animated avatars, banners and server icons on Windows.
 +
-+use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Mutex, OnceLock, PoisonError};
 +
-+static ACTIVE: AtomicBool = AtomicBool::new(false);
++use phoenix_sigs::locate::{
++   CodePatch,
++   always_animate::{PlaybackPatch, playback},
++};
 +
-+pub fn set(enabled: bool) {
-+   if ACTIVE.swap(enabled, Ordering::Relaxed) != enabled {
-+      crate::accessories::invalidate_discord_windows();
++static PATCH: OnceLock<PlaybackPatch> = OnceLock::new();
++static HOLDERS: Mutex<usize> = Mutex::new(0);
++
++pub fn install(ix: &crate::located::LazyIndex<'_>) {
++   match playback(ix) {
++      Ok(patch) => {
++         let _ = PATCH.set(patch);
++      },
++      Err(err) => log::warn!("always animate: {err}"),
 +   }
 +}
 +
 +pub fn ready() -> bool {
-+   #[cfg(all(windows, x86_desktop))]
-+   {
-+      native::ready()
++   PATCH.get().is_some()
++}
++
++pub fn acquire() -> bool {
++   let Some(patch) = PATCH.get() else {
++      return false;
++   };
++   let mut holders = HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
++   if *holders == 0 {
++      if !write(&patch.threshold, true) {
++         return false;
++      }
++      if !write(&patch.result, true) {
++         write(&patch.threshold, false);
++         return false;
++      }
++      log::info!("always animate: enabled native visibility branch");
++      crate::accessories::invalidate_discord_windows();
 +   }
-+   #[cfg(not(all(windows, x86_desktop)))]
-+   {
-+      false
++   *holders += 1;
++   true
++}
++
++pub fn release() {
++   let Some(patch) = PATCH.get() else {
++      return;
++   };
++   let mut holders = HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
++   *holders = holders.saturating_sub(1);
++   if *holders == 0 && write(&patch.result, false) {
++      write(&patch.threshold, false);
++      crate::accessories::invalidate_discord_windows();
 +   }
 +}
 +
-+#[cfg(all(windows, x86_desktop))]
-+pub use native::install;
-+
-+#[cfg(all(windows, x86_desktop))]
-+mod native {
-+   use std::{ffi::c_void, sync::OnceLock};
-+
-+   use phoenix_hook::image::Image;
-+   use phoenix_sigs::locate::always_animate::playback;
-+
-+   use super::{ACTIVE, Ordering};
-+
-+   type Playback = unsafe extern "C" fn(*const c_void, u8, f32, bool) -> bool;
-+   static ORIGINAL: OnceLock<Playback> = OnceLock::new();
-+
-+   pub fn ready() -> bool {
-+      ORIGINAL.get().is_some()
-+   }
-+
-+   pub fn install(image: &Image<'static>) {
-+      let target = match playback(image) {
-+         Ok(target) => target,
-+         Err(err) => {
-+            log::warn!("always animate: {err}");
-+            return;
-+         },
-+      };
-+      // SAFETY: Startup is still single-threaded with respect to the target, whose
-+      // Windows x64 argument and return layout the locator identifies.
-+      let original = unsafe {
-+         crate::hook::<Playback>(image, target, detour as *const () as usize, "always animate")
-+      };
-+      if let Some(original) = original {
-+         let _ = ORIGINAL.set(original);
-+      }
-+   }
-+
-+   unsafe extern "C" fn detour(
-+      state: *const c_void,
-+      kind: u8,
-+      visible_ratio: f32,
-+      interacting: bool,
-+   ) -> bool {
-+      let Some(original) = ORIGINAL.get() else {
++fn write(patch: &CodePatch, enabled: bool) -> bool {
++   let Some(state) = phoenix_runtime::state() else {
++      return false;
++   };
++   let (source, target) = if enabled {
++      (patch.shipped[0], patch.patched[0])
++   } else {
++      (patch.patched[0], patch.shipped[0])
++   };
++   match state.image.read(patch.site, 1) {
++      Some([current]) if *current == target => return true,
++      Some([current]) if *current == source => {},
++      _ => {
++         log::warn!("always animate: unexpected byte at {:#x}", patch.site);
 +         return false;
-+      };
-+      // Native MediaKind 3, 4 and 5 are avatar, banner and guild icon.
-+      let auto_play = ACTIVE.load(Ordering::Relaxed)
-+         && matches!(kind, 3..=5)
-+         && visible_ratio > 0.0;
-+      // SAFETY: The original receives its live state and media kind from its own
-+      // caller. Only the interaction boolean is overridden.
-+      unsafe { original(state, kind, visible_ratio, interacting || auto_play) }
++      },
++   }
++   // SAFETY: A single-byte x86 branch displacement is replaced atomically.
++   // Its old and new destinations both stay valid while the other branch changes.
++   match unsafe { state.image.write_code(patch.site, &[target]) } {
++      Ok(()) => true,
++      Err(err) => {
++         log::warn!("always animate: {err}");
++         false
++      },
 +   }
 +}
 diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
-index 5f5c50c..b8bcabc 100644
+index 5f5c50c..9fc4419 100644
 --- a/crates/runtime-desktop/src/holds.rs
 +++ b/crates/runtime-desktop/src/holds.rs
-@@ -11,6 +11,7 @@ use std::sync::{
+@@ -10,6 +10,9 @@ use std::sync::{
+    },
  };
  
++#[cfg(all(windows, x86_desktop))]
++use crate::always_animate;
++
  use crate::{
-+   always_animate,
     avatar_viewer,
     call_buttons,
-    call_idle::{
-@@ -36,6 +37,7 @@ use crate::{
+@@ -36,6 +39,8 @@ use crate::{
  pub enum Hold {
     HiddenCount(Count),
     CallIdleOff(Timer),
++   #[cfg(all(windows, x86_desktop))]
 +   AlwaysAnimateMedia,
     AvatarViewer,
     StreamQuality,
     CollapsedChannels,
-@@ -63,6 +65,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+@@ -63,6 +68,8 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
        Hold::QuickReactions(_) => reactions::ready(),
        Hold::HiddenGift => composer::hide_gift(true),
        Hold::Spotify(tweak) => spotify::acquire(tweak),
-+      Hold::AlwaysAnimateMedia => always_animate::ready(),
++      #[cfg(all(windows, x86_desktop))]
++      Hold::AlwaysAnimateMedia => always_animate::acquire(),
        Hold::AvatarViewer => avatar_viewer::ready(),
        Hold::StreamQuality => stream::ready(),
        Hold::HiddenCalls => call_buttons::ready(),
-@@ -116,7 +119,8 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+@@ -116,6 +123,8 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
           },
           Hold::Spotify(tweak) => spotify::release(tweak),
           Hold::QuickReactions(_) => reactions_gone = true,
--         Hold::AvatarViewer
-+         Hold::AlwaysAnimateMedia
-+         | Hold::AvatarViewer
++         #[cfg(all(windows, x86_desktop))]
++         Hold::AlwaysAnimateMedia => always_animate::release(),
+          Hold::AvatarViewer
           | Hold::StreamQuality
           | Hold::HiddenCalls
-          | Hold::HiddenCount(_)
-@@ -146,6 +150,7 @@ fn apply(held: &[Held]) {
-       if let Hold::CallIdleOff(timer) = entry.hold { Some(timer) } else { None }
-    }));
-    avatar_viewer::unlock(held.iter().any(|entry| entry.hold == Hold::AvatarViewer));
-+   always_animate::set(held.iter().any(|entry| entry.hold == Hold::AlwaysAnimateMedia));
-    stream::unlock(held.iter().any(|entry| entry.hold == Hold::StreamQuality));
-    call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));
- }
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index d4b410e..7bbd3de 100644
+index d4b410e..d2068fa 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -2292,6 +2292,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+@@ -2292,6 +2292,20 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
        )?;
     }
  
++   #[cfg(all(windows, x86_desktop))]
 +   if crate::always_animate::ready() {
 +      let owner = plugin.to_owned();
 +      ui.set(
 +         "alwaysAnimateMedia",
 +         Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-+            hold_handle(&ctx, &owner, Hold::AlwaysAnimateMedia)
++            let Some(id) = holds::take(&owner, Hold::AlwaysAnimateMedia) else {
++               return Err(Exception::throw_message(&ctx, "Could not enable native autoplay."));
++            };
++            Function::new(ctx.clone(), move || holds::release(id))
 +         })?,
 +      )?;
 +   }
@@ -164,37 +169,38 @@ index d4b410e..7bbd3de 100644
     ui.set(
        "addMessageAccessory",
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 9b8b23c..51eeac6 100644
+index 9b8b23c..6c266d4 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -5,6 +5,7 @@
+@@ -5,6 +5,8 @@
  #![cfg(any(windows, target_os = "macos", target_os = "linux"))]
  
  mod accessories;
++#[cfg(all(windows, x86_desktop))]
 +mod always_animate;
  mod avatar_viewer;
  mod badges;
  mod cache;
-@@ -348,6 +349,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+@@ -348,6 +350,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
        views::install(&ix);
     }
     feature("spotify", || spotify::install(&ix));
 +   #[cfg(all(windows, x86_desktop))]
-+   feature("always_animate", || always_animate::install(&image));
++   feature("always_animate", || always_animate::install(&ix));
     feature("sidebar", || sidebar::install(&image, &ix));
     feature("forward", || forward::install(&ix));
     feature("reactions", || reactions::install(&ix));
 diff --git a/crates/sigs/src/locate/always_animate.rs b/crates/sigs/src/locate/always_animate.rs
 new file mode 100644
-index 0000000..0666df7
+index 0000000..9502634
 --- /dev/null
 +++ b/crates/sigs/src/locate/always_animate.rs
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,61 @@
 +//! Windows x64 media playback policy, shared by the renderer and `media_plays`.
 +
 +use phoenix_hook::{image::Image, pattern::Pattern};
 +
-+use crate::Found;
++use crate::{Found, index::Index, locate::CodePatch};
 +
 +const ENTRY: Pattern = Pattern::new(concat!(
 +   "56 57 53 48 83 EC 50 0F 29 74 24 40 80 79 1D 00 0F 85 ?? ?? ?? ?? ",
@@ -210,7 +216,25 @@ index 0000000..0666df7
 +const RETURN_INTERACTION: Pattern =
 +   Pattern::new("89 F0 0F 28 74 24 40 48 83 C4 50 5B 5F 5E C3");
 +
-+pub fn playback(image: &Image<'_>) -> Found<usize> {
++const MERGE_VISIBILITY: Pattern = Pattern::new("44 08 C6 EB 66");
++
++pub struct PlaybackPatch {
++   pub threshold: CodePatch,
++   pub result: CodePatch,
++}
++
++pub fn playback(ix: &Index<'_>) -> Found<PlaybackPatch> {
++   let target = playback_function(ix.image)?;
++   Ok(PlaybackPatch {
++      // Avatar, banner and guild icon use the positive visibility threshold
++      // Phoenix already loads at +0x68 instead of comparing against zero.
++      threshold: CodePatch::at(ix, target + 0x62, &[0x05])?,
++      // Reuse the native OR and return at +0x4e so existing hover stays true.
++      result: CodePatch::at(ix, target + 0x7b, &[0xd2])?,
++   })
++}
++
++fn playback_function(image: &Image<'_>) -> Found<usize> {
 +   let mut candidates = image.scan(ENTRY).into_iter().filter(|&target| {
 +      let Some((start, end)) = image.function_bounds(target) else {
 +         return false;
@@ -221,7 +245,9 @@ index 0000000..0666df7
 +      let Some(body) = image.read(start, end - start) else {
 +         return false;
 +      };
-+      INTERACTION_ONLY.find_in(body) == [0x53] && RETURN_INTERACTION.find_in(body) == [0xb9]
++      INTERACTION_ONLY.find_in(body) == [0x53]
++         && RETURN_INTERACTION.find_in(body) == [0xb9]
++         && MERGE_VISIBILITY.find_in(body) == [0x4e]
 +   });
 +   let Some(target) = candidates.next() else {
 +      return Err("Windows media playback policy not recognized".to_owned());

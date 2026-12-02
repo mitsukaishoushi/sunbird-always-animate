@@ -1,5 +1,5 @@
 // @description Autoplays visible animated avatars, banners and server icons.
-// @version 0.1.0
+// @version 0.1.1
 // @enabled false
 
 (() => {
