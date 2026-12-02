@@ -1,0 +1,246 @@
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index df790b7..5cd1b2e 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1646,6 +1646,9 @@ declare namespace Phoenix {
+     /// avatars opened from then on. Desktop only, absent on runtimes from before it, and a no-op
+     /// where the viewer could not be hooked.
+     unlockAvatarViewer?(): Remover;
++    /// Autoplays visible animated avatars, banners and server icons until the remover runs.
++    /// Available on Windows builds with the native playback hook.
++    alwaysAnimateMedia?(): Remover;
+     /// Unlocks Go Live's Nitro and boost tiers (HD, 1080p, 1440p, Source, 60 FPS) until the
+     /// returned function runs. A no-op on mobile and where the checks could not be hooked.
+     unlockStreamQuality?(): Remover;
+diff --git a/crates/runtime-desktop/src/always_animate.rs b/crates/runtime-desktop/src/always_animate.rs
+new file mode 100644
+index 0000000..c32da1e
+--- /dev/null
++++ b/crates/runtime-desktop/src/always_animate.rs
+@@ -0,0 +1,78 @@
++//! Autoplay of visible animated avatars, banners and server icons on Windows.
++
++use std::sync::atomic::{AtomicBool, Ordering};
++
++static ACTIVE: AtomicBool = AtomicBool::new(false);
++
++pub fn set(enabled: bool) {
++   if ACTIVE.swap(enabled, Ordering::Relaxed) != enabled {
++      crate::accessories::invalidate_discord_windows();
++   }
++}
++
++pub fn ready() -> bool {
++   #[cfg(all(windows, x86_desktop))]
++   {
++      native::ready()
++   }
++   #[cfg(not(all(windows, x86_desktop)))]
++   {
++      false
++   }
++}
++
++#[cfg(all(windows, x86_desktop))]
++pub use native::install;
++
++#[cfg(all(windows, x86_desktop))]
++mod native {
++   use std::{ffi::c_void, sync::OnceLock};
++
++   use phoenix_hook::image::Image;
++   use phoenix_sigs::locate::always_animate::playback;
++
++   use super::{ACTIVE, Ordering};
++
++   type Playback = unsafe extern "C" fn(*const c_void, u8, f32, bool) -> bool;
++   static ORIGINAL: OnceLock<Playback> = OnceLock::new();
++
++   pub fn ready() -> bool {
++      ORIGINAL.get().is_some()
++   }
++
++   pub fn install(image: &Image<'static>) {
++      let target = match playback(image) {
++         Ok(target) => target,
++         Err(err) => {
++            log::warn!("always animate: {err}");
++            return;
++         },
++      };
++      // SAFETY: Startup is still single-threaded with respect to the target, whose
++      // Windows x64 argument and return layout the locator identifies.
++      let original = unsafe {
++         crate::hook::<Playback>(image, target, detour as *const () as usize, "always animate")
++      };
++      if let Some(original) = original {
++         let _ = ORIGINAL.set(original);
++      }
++   }
++
++   unsafe extern "C" fn detour(
++      state: *const c_void,
++      kind: u8,
++      visible_ratio: f32,
++      interacting: bool,
++   ) -> bool {
++      let Some(original) = ORIGINAL.get() else {
++         return false;
++      };
++      // Native MediaKind 3, 4 and 5 are avatar, banner and guild icon.
++      let auto_play = ACTIVE.load(Ordering::Relaxed)
++         && matches!(kind, 3..=5)
++         && visible_ratio > 0.0;
++      // SAFETY: The original receives its live state and media kind from its own
++      // caller. Only the interaction boolean is overridden.
++      unsafe { original(state, kind, visible_ratio, interacting || auto_play) }
++   }
++}
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 5f5c50c..b8bcabc 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -11,6 +11,7 @@ use std::sync::{
+ };
+ 
+ use crate::{
++   always_animate,
+    avatar_viewer,
+    call_buttons,
+    call_idle::{
+@@ -36,6 +37,7 @@ use crate::{
+ pub enum Hold {
+    HiddenCount(Count),
+    CallIdleOff(Timer),
++   AlwaysAnimateMedia,
+    AvatarViewer,
+    StreamQuality,
+    CollapsedChannels,
+@@ -63,6 +65,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::QuickReactions(_) => reactions::ready(),
+       Hold::HiddenGift => composer::hide_gift(true),
+       Hold::Spotify(tweak) => spotify::acquire(tweak),
++      Hold::AlwaysAnimateMedia => always_animate::ready(),
+       Hold::AvatarViewer => avatar_viewer::ready(),
+       Hold::StreamQuality => stream::ready(),
+       Hold::HiddenCalls => call_buttons::ready(),
+@@ -116,7 +119,8 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          },
+          Hold::Spotify(tweak) => spotify::release(tweak),
+          Hold::QuickReactions(_) => reactions_gone = true,
+-         Hold::AvatarViewer
++         Hold::AlwaysAnimateMedia
++         | Hold::AvatarViewer
+          | Hold::StreamQuality
+          | Hold::HiddenCalls
+          | Hold::HiddenCount(_)
+@@ -146,6 +150,7 @@ fn apply(held: &[Held]) {
+       if let Hold::CallIdleOff(timer) = entry.hold { Some(timer) } else { None }
+    }));
+    avatar_viewer::unlock(held.iter().any(|entry| entry.hold == Hold::AvatarViewer));
++   always_animate::set(held.iter().any(|entry| entry.hold == Hold::AlwaysAnimateMedia));
+    stream::unlock(held.iter().any(|entry| entry.hold == Hold::StreamQuality));
+    call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));
+ }
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index d4b410e..7bbd3de 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -2292,6 +2292,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+       )?;
+    }
+ 
++   if crate::always_animate::ready() {
++      let owner = plugin.to_owned();
++      ui.set(
++         "alwaysAnimateMedia",
++         Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
++            hold_handle(&ctx, &owner, Hold::AlwaysAnimateMedia)
++         })?,
++      )?;
++   }
++
+    let owner = plugin.to_owned();
+    ui.set(
+       "addMessageAccessory",
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 9b8b23c..51eeac6 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -5,6 +5,7 @@
+ #![cfg(any(windows, target_os = "macos", target_os = "linux"))]
+ 
+ mod accessories;
++mod always_animate;
+ mod avatar_viewer;
+ mod badges;
+ mod cache;
+@@ -348,6 +349,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+       views::install(&ix);
+    }
+    feature("spotify", || spotify::install(&ix));
++   #[cfg(all(windows, x86_desktop))]
++   feature("always_animate", || always_animate::install(&image));
+    feature("sidebar", || sidebar::install(&image, &ix));
+    feature("forward", || forward::install(&ix));
+    feature("reactions", || reactions::install(&ix));
+diff --git a/crates/sigs/src/locate/always_animate.rs b/crates/sigs/src/locate/always_animate.rs
+new file mode 100644
+index 0000000..0666df7
+--- /dev/null
++++ b/crates/sigs/src/locate/always_animate.rs
+@@ -0,0 +1,41 @@
++//! Windows x64 media playback policy, shared by the renderer and `media_plays`.
++
++use phoenix_hook::{image::Image, pattern::Pattern};
++
++use crate::Found;
++
++const ENTRY: Pattern = Pattern::new(concat!(
++   "56 57 53 48 83 EC 50 0F 29 74 24 40 80 79 1D 00 0F 85 ?? ?? ?? ?? ",
++   "44 89 CE 0F 28 F2 89 D3 48 89 CF"
++));
++
++// The kind range 3..=5 takes the interaction-only path to the return of ESI.
++const INTERACTION_ONLY: Pattern = Pattern::new(concat!(
++   "0F B6 CB 8D 51 FD 83 FA 03 73 05 0F 57 C0 EB 0D 83 F9 02 73 32 ",
++   "F3 0F 10 05 ?? ?? ?? ?? 0F 2E F0 41 0F 93 C0 83 FA 03 72 3D"
++));
++
++const RETURN_INTERACTION: Pattern =
++   Pattern::new("89 F0 0F 28 74 24 40 48 83 C4 50 5B 5F 5E C3");
++
++pub fn playback(image: &Image<'_>) -> Found<usize> {
++   let mut candidates = image.scan(ENTRY).into_iter().filter(|&target| {
++      let Some((start, end)) = image.function_bounds(target) else {
++         return false;
++      };
++      if start != target || end - start != 0xcd {
++         return false;
++      }
++      let Some(body) = image.read(start, end - start) else {
++         return false;
++      };
++      INTERACTION_ONLY.find_in(body) == [0x53] && RETURN_INTERACTION.find_in(body) == [0xb9]
++   });
++   let Some(target) = candidates.next() else {
++      return Err("Windows media playback policy not recognized".to_owned());
++   };
++   if candidates.next().is_some() {
++      return Err("Windows media playback policy is ambiguous".to_owned());
++   }
++   Ok(target)
++}
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index fdb2d34..6abf46a 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -2,6 +2,8 @@
+ //! every binary of its [`Family`], whatever the ISA.
+ 
+ #[cfg(desktop_locators)]
++#[cfg(all(windows, target_arch = "x86_64"))]
++pub mod always_animate;
+ pub mod call_idle;
+ #[cfg(desktop_locators)]
+ pub mod build_expiry;
